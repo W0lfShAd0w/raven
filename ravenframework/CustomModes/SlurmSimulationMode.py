@@ -114,8 +114,14 @@ class SlurmSimulationMode(Simulation.SimulationMode):
       mpiParams = ""
     # Create the mpiexec pre command
     # Note, with defaults the precommand is "mpiexec -f nodeFile -n numMPI"
+    # mpiexec launches its per-node daemon on remote nodes via an internal srun
+    # call that inherits SLURM_MEM_PER_CPU/SLURM_MEM_PER_NODE from this process's
+    # environment; Slurm sets both when --mem-per-cpu is used, and srun refuses to
+    # run with both set ("... are mutually exclusive"), so clear SLURM_MEM_PER_NODE
+    # (and SLURM_MEM_PER_GPU for the analogous case) before the mpiexec call.
     if self.__createPrecommand:
-      newRunInfo['precommand'] = runInfoDict["MPIExec"]+" "+mpiParams+nodeCommand+" -n "+str(numMPI)+" "+runInfoDict['precommand']
+      envPrefix = "env -u SLURM_MEM_PER_NODE -u SLURM_MEM_PER_GPU "
+      newRunInfo['precommand'] = envPrefix+runInfoDict["MPIExec"]+" "+mpiParams+nodeCommand+" -n "+str(numMPI)+" "+runInfoDict['precommand']
     else:
       newRunInfo['precommand'] = runInfoDict['precommand']
     if runInfoDict['NumThreads'] > 1:
