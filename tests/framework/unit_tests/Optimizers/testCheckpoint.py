@@ -28,6 +28,7 @@ sys.path.append(ravenPath)
 from ravenframework.CustomDrivers import DriverUtils
 DriverUtils.doSetup()
 from ravenframework.Optimizers.GeneticAlgorithm import GeneticAlgorithm
+from ravenframework.Optimizers.MultiObjectiveGeneticAlgorithm import MultiObjectiveGeneticAlgorithm
 # imported via importlib (not "import ... as"): the Optimizers package __init__ rebinds the
 # attribute "RavenSampled" to the class, which would shadow the submodule otherwise
 RavenSampledModule = importlib.import_module('ravenframework.Optimizers.RavenSampled')
@@ -145,6 +146,84 @@ checkSame('restored rerunsSinceAccept matches original', ga2._rerunsSinceAccept,
 checkSame('restored stepCounter matches original', ga2._RavenSampled__stepCounter, {0: 4})
 checkSame('restored submission queue matches original', list(ga2._submissionQueue), list(ga._submissionQueue))
 checkTrue('restored dedup cache retains the cached point', dedupKey in ga2._evaluatedSubmissionData)
+
+#
+# Regression test: MultiObjectiveGeneticAlgorithm._populationCache (and multiBestOutputs) were
+# never round-tripped through _getCheckpointState/_restoreCheckpointState. On restart that left
+# _populationCache as the fresh-instance empty dict, so a surviving parent carried over from
+# before the checkpoint had no cached model outputs (e.g. maxPinBU, LHGR_Fq); the very next
+# SolutionExport write for that individual then raised a KeyError on whichever such output was
+# checked first, crashing the restarted run on its first post-restart generation. Cache keys are
+# tuples, which JSON cannot use as dict keys, so the fix stores it as a list of (key, entries)
+# pairs rather than a raw dict.
+#
+def makeMultiGA(name='testMultiOpt'):
+  """
+    Builds a minimal MultiObjectiveGeneticAlgorithm instance with just enough state set to
+    exercise checkpoint logic directly, bypassing the full XML handleInput path.
+    @ In, name, str, optional, name to assign to the optimizer instance
+    @ Out, moga, MultiObjectiveGeneticAlgorithm, minimal instance
+  """
+  moga = MultiObjectiveGeneticAlgorithm()
+  moga.name = name
+  moga.toBeSampled = {'x1': 'dummyDist', 'x2': 'dummyDist'}
+  moga._objectiveVar = ['obj1', 'obj2']
+  moga._minMax = ['min', 'max']
+  moga._solutionExport = None
+  moga._isMultiObjective = True
+  moga._populationSize = 4
+  return moga
+
+moga = makeMultiGA()
+chromosomeKey = (0.5, 0.25)
+moga._populationCache = {chromosomeKey: [{'maxPinBU': 45.3, 'LHGR_Fq': np.array([1.1, 2.2])}]}
+moga.multiBestOutputs = {'maxPinBU': np.array([45.3, 50.1])}
+
+multiState = moga._getCheckpointState()
+multiEncoded = json.loads(json.dumps(RavenSampledModule._encodeCheckpointState(multiState)))
+multiDecoded = RavenSampledModule._decodeCheckpointState(multiEncoded)
+
+moga2 = makeMultiGA()
+moga2._restoreCheckpointState(multiDecoded)
+checkTrue('restored populationCache has the original chromosome key',
+          chromosomeKey in moga2._populationCache)
+checkSame('restored populationCache entry retains maxPinBU',
+          moga2._populationCache[chromosomeKey][0]['maxPinBU'], 45.3)
+checkTrue('restored multiBestOutputs retains maxPinBU array',
+          np.array_equal(moga2.multiBestOutputs['maxPinBU'], np.array([45.3, 50.1])))
+
+#
+# Regression test: a checkpoint written BEFORE _populationCache existed in the state schema
+# (every real .ravenrst on disk predating that fix) has no '_populationCache' entry in its
+# 'state' dict at all, so _restoreCheckpointState leaves the cache empty regardless of the fix
+# above -- confirmed live: resuming a production run from exactly such a checkpoint reproduced
+# the original "KeyError: maxPinBU" crash on its first post-restart generation even with the
+# fix in place. The outputs are NOT lost, though: they're still in the checkpoint's restored
+# SolutionExport rows (every row the run ever wrote). _backfillStateFromRestoredRows rebuilds
+# _populationCache from those rows using each row's own decision-variable (gene) values as the
+# chromosome key, so a legacy checkpoint recovers the exact same cache a new-format one would
+# have restored directly.
+#
+moga = makeMultiGA()
+legacyRows = [
+  {'x1': np.atleast_1d(0.5), 'x2': np.atleast_1d(0.25), 'maxPinBU': np.atleast_1d(45.3), 'LHGR_Fq': np.atleast_1d(1.1)},
+  {'x1': np.atleast_1d(0.7), 'x2': np.atleast_1d(0.9), 'maxPinBU': np.atleast_1d(60.0), 'LHGR_Fq': np.atleast_1d(1.4)},
+]
+moga._backfillStateFromRestoredRows(legacyRows)
+backfilledKey = moga._buildChromosomeKey({'x1': 0.5, 'x2': 0.25})
+checkTrue('backfill rebuilds the populationCache entry for a legacy-checkpoint row',
+          backfilledKey in moga._populationCache)
+checkSame('backfilled populationCache entry retains maxPinBU',
+          moga._populationCache[backfilledKey][0]['maxPinBU'], 45.3)
+
+# A checkpoint that DOES already have populationCache entries (new-format) must not be
+# clobbered by the backfill -- it's a no-op whenever the cache is already non-empty.
+mogaAlreadyCached = makeMultiGA()
+existingKey = (0.1, 0.2)
+mogaAlreadyCached._populationCache = {existingKey: [{'maxPinBU': 10.0}]}
+mogaAlreadyCached._backfillStateFromRestoredRows(legacyRows)
+checkSame('backfill is a no-op when the populationCache already has entries',
+          list(mogaAlreadyCached._populationCache.keys()), [existingKey])
 
 #
 # Full round-trip through an actual HDF5 checkpoint file via _writeCheckpoint/_restoreFromCheckpoint
@@ -310,6 +389,55 @@ with tempfile.TemporaryDirectory() as tmpDir:
     with _h5py.File(checkpointPath, 'r') as hf:
       acceptedVals = [v.decode() if isinstance(v, bytes) else v for v in hf['solutionExport']['accepted'][()]]
       checkSame('uniform-string column round-trips unchanged', acceptedVals, ['first', 'first'])
+
+#
+# Regression test (HDF5 level, matching the actual production failure): a MultiObjectiveGeneticAlgorithm
+# checkpoint written by code that predates _populationCache's addition to the state schema has no
+# '_populationCache' key in its 'state' blob at all (not just an empty one). _restoreFromCheckpoint
+# must backfill the cache from the restored SolutionExport rows in that case, via
+# _backfillStateFromRestoredRows, so the next generation's SolutionExport write for a surviving
+# (non-re-evaluated) parent doesn't KeyError on a missing cached output (e.g. maxPinBU).
+#
+with tempfile.TemporaryDirectory() as tmpDir:
+  legacyCheckpointPath = os.path.join(tmpDir, 'test_legacy_no_populationCache.ravenrst')
+
+  mogaWrite = makeMultiGA()
+  mogaWrite._checkpointFile = legacyCheckpointPath
+  mogaWrite._checkpointInterval = 1
+  mogaWrite._populationCache = {(0.5, 0.25): [{'maxPinBU': 45.3, 'LHGR_Fq': 1.1}]}
+  legacySolutionExportDataset = xr.Dataset(
+    {
+      'x1': ('RAVEN_sample_ID', [0.5]),
+      'x2': ('RAVEN_sample_ID', [0.25]),
+      'maxPinBU': ('RAVEN_sample_ID', [45.3]),
+      'LHGR_Fq': ('RAVEN_sample_ID', [1.1]),
+    },
+    coords={'RAVEN_sample_ID': [0]},
+  )
+  mogaWrite._solutionExport = _FakeSolutionExport(legacySolutionExportDataset)
+  mogaWrite._writeCheckpoint()
+  checkTrue('legacy-format checkpoint file was written to disk', os.path.exists(legacyCheckpointPath))
+
+  # Simulate a checkpoint written before _populationCache was added to the state schema by
+  # stripping it back out of the already-written file's 'state' blob (rather than hand-rolling
+  # a separate writer), so this test fails the moment the state dict's shape changes again.
+  import h5py as _h5py
+  with _h5py.File(legacyCheckpointPath, 'r+') as hf:
+    legacyState = json.loads(hf['state'][()])
+    checkTrue('sanity: the written state actually has a _populationCache key to remove',
+              '_populationCache' in legacyState)
+    del legacyState['_populationCache']
+    del hf['state']
+    hf.create_dataset('state', data=np.bytes_(json.dumps(legacyState)))
+
+  mogaReadLegacy = makeMultiGA()
+  mogaReadLegacy._restartFromFile = legacyCheckpointPath
+  mogaReadLegacy._restoreFromCheckpoint()
+  checkTrue('legacy checkpoint restore backfills populationCache from restored SolutionExport rows',
+            (0.5, 0.25) in mogaReadLegacy._populationCache)
+  if (0.5, 0.25) in mogaReadLegacy._populationCache:
+    checkSame('backfilled HDF5-restored populationCache entry retains maxPinBU',
+              mogaReadLegacy._populationCache[(0.5, 0.25)][0]['maxPinBU'], 45.3)
 
 #
 # Validation failures: mismatched optimizer type, mismatched sampled-variable set

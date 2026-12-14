@@ -599,6 +599,20 @@ class RavenSampled(Optimizer):
       (ast.literal_eval(k), v) for k, v in state['_evaluatedSubmissionData'].items())
     self._trimDedupCache()  # in case an older, uncapped checkpoint exceeds the current cap
 
+  def _backfillStateFromRestoredRows(self, rows):
+    """
+      Hook for inheritors to rebuild any derived runtime state from the restored SolutionExport
+      rows that isn't itself present in the checkpoint's 'state' dict -- e.g. a per-chromosome
+      output cache added to the state schema after some still-valid checkpoints were written.
+      Those checkpoints' SolutionExport rows still carry the needed outputs (maxPinBU, LHGR_Fq,
+      etc., keyed by the chromosome's decision variables), so the derived state can be rebuilt
+      from them instead of leaving it empty and failing on the first generation that expects it
+      to already be populated for a surviving (non-re-evaluated) parent. No-op by default.
+      @ In, rows, list of dict, SolutionExport rows restored from the checkpoint file
+      @ Out, None
+    """
+    pass
+
   def _validateCheckpoint(self, checkpoint):
     """
       Validates that a loaded checkpoint is compatible with the current XML configuration.
@@ -768,9 +782,12 @@ class RavenSampled(Optimizer):
       self.raiseAMessage(f'Optimizer state restored: counter={self.counter}, batchId={self.batchId}, '
                          f'active trajectories={self._activeTraj}, '
                          f'converged trajectories={list(self._convergedTraj.keys())}.')
-      # Reconstruct SolutionExport rows from the columnar datasets
+      # Reconstruct SolutionExport rows from the columnar datasets. Read regardless of whether a
+      # live SolutionExport is attached: _backfillStateFromRestoredRows below may still need these
+      # rows (e.g. to rebuild a per-chromosome output cache absent from this checkpoint's 'state'
+      # blob) even when there's nothing to replay them into.
       seGrp = hf.get('solutionExport')
-      if seGrp is not None and seGrp.attrs.get('nRows', 0) > 0 and self._solutionExport is not None:
+      if seGrp is not None and seGrp.attrs.get('nRows', 0) > 0:
         nRows    = int(seGrp.attrs['nRows'])
         varNames = list(seGrp.keys())
         self.raiseAMessage(f'Reading {nRows} SolutionExport row(s) from restart file ...')
@@ -782,7 +799,7 @@ class RavenSampled(Optimizer):
               val = val.decode('utf-8')
             row[var] = np.atleast_1d(val)
           rows.append(row)
-      elif self._solutionExport is not None:
+      else:
         self.raiseADebug('No SolutionExport data found in restart file.')
     if rows and self._solutionExport is not None:
       try:
@@ -791,6 +808,7 @@ class RavenSampled(Optimizer):
         self.raiseAMessage(f'Restored {len(rows)} SolutionExport row(s) from restart file.')
       except Exception as err:
         self.raiseAWarning(f'Could not restore SolutionExport data from restart file: {err}')
+    self._backfillStateFromRestoredRows(rows)
     self._checkpointRestored = True
     gen = checkpoint.get('generation', 'unknown')
     self.raiseAMessage(f'Successfully resumed optimizer "{self.name}" from restart file '

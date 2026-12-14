@@ -185,6 +185,36 @@ class MultiObjectiveGeneticAlgorithm(GeneticAlgorithm):
     self.ahd                     = state.get('ahd', np.nan)
     self.hdsm                    = state.get('hdsm', np.nan)
 
+  def _backfillStateFromRestoredRows(self, rows):
+    """
+      Rebuilds _populationCache from restored SolutionExport rows when the checkpoint being
+      restored predates _populationCache's addition to the state schema (so _restoreCheckpointState
+      left it empty). Those older checkpoints still carry every row's outputs (maxPinBU, LHGR_Fq,
+      etc.) in the SolutionExport group, keyed implicitly by that row's decision-variable (gene)
+      values -- the same values _buildChromosomeKey uses -- so the cache can be reconstructed from
+      them instead of staying empty and failing the next generation's SolutionExport write for any
+      surviving (non-re-evaluated) parent. No-op if the cache already has entries (e.g. a checkpoint
+      written by code that already serializes it).
+      @ In, rows, list of dict, SolutionExport rows restored from the checkpoint file
+      @ Out, None
+    """
+    if self._populationCache or not rows or not list(self.toBeSampled.keys()):
+      return
+    backfilled = 0
+    for row in rows:
+      entry = {}
+      for var, val in row.items():
+        arr = np.asarray(val)
+        entry[var] = arr.item() if arr.size == 1 else arr.copy()
+      key = self._buildChromosomeKey(entry)
+      if key is None:
+        continue
+      self._populationCache.setdefault(key, []).append(entry)
+      backfilled += 1
+    if backfilled:
+      self.raiseAMessage(f'Backfilled population output cache with {backfilled} entries from '
+                         'restored SolutionExport rows (checkpoint predates cache serialization).')
+
   @classmethod
   def getInputSpecification(cls):
     """
