@@ -985,11 +985,13 @@ class MultiObjectiveGeneticAlgorithm(GeneticAlgorithm):
                 value = baseArray.item()
               elif baseArray.shape[0] > i:
                 value = np.take(baseArray, i, axis=0)
-            if value is not None:
-              rlzDict[var] = value
+            # Every solutionExport row must carry the same fixed set of columns (cached_ndarray
+            # is a fixed-width array), so a cache miss gets an explicit NaN placeholder rather
+            # than leaving this column out of the row entirely -- omitting it here would narrow
+            # just this row and crash the next row's append with a width mismatch.
+            rlzDict[var] = value if value is not None else np.atleast_1d(np.nan)
             continue
-          if var in cachedOutputs:
-            rlzDict[var] = cachedOutputs[var]
+          rlzDict[var] = cachedOutputs[var] if var in cachedOutputs else np.atleast_1d(np.nan)
         self._updateSolutionExport(traj, rlzDict, acceptable, None)
 
     if acceptable in ('accepted', 'first'):
