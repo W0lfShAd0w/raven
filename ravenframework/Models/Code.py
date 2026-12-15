@@ -21,6 +21,7 @@ import copy
 import shutil
 import platform
 import shlex
+import signal
 import time
 import numpy as np
 import pandas as pd
@@ -514,6 +515,36 @@ class Code(Model):
             self.raiseAWarning("Permission denied to open executable ! Skipping!")
     return origCommand
 
+  def _killProcessTree(self, process):
+    """
+      Terminates a running code subprocess and its full process group (e.g. a shell wrapping
+      mpiexec/prterun, plus whatever those spawned). Sends SIGTERM first so MPI launchers get a
+      chance to propagate the termination to remote-node processes they started (a plain SIGKILL
+      on the launcher alone leaves those remote processes orphaned and running indefinitely), then
+      escalates to SIGKILL for anything still alive after a short grace period.
+      @ In, process, subprocess.Popen, the running process to terminate
+      @ Out, None
+    """
+    if platform.system() == 'Windows':
+      process.kill()
+      return
+    try:
+      pgid = os.getpgid(process.pid)
+      os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+      return
+    graceSeconds, pollInterval, waited = 5.0, 0.2, 0.0
+    while waited < graceSeconds:
+      process.poll()
+      if process.returncode is not None:
+        return
+      time.sleep(pollInterval)
+      waited += pollInterval
+    try:
+      os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+      pass
+
   @Parallel()
   def evaluateSample(self, myInput, samplerType, kwargs):
     """
@@ -652,9 +683,15 @@ class Code(Model):
     localenv.pop('PYTHONPATH',None)
     ## This code should be evaluated by the job handler, so it is fine to wait
     ## until the execution of the external subprocess completes.
+    # Start the command in its own process group (POSIX only) so that on a walltime kill we can
+    # signal the whole tree (e.g. a shell wrapping mpiexec/prterun), not just the immediate child.
+    # Without this, process.kill() below only kills the shell/mpiexec launcher: the remote PARCS
+    # processes mpiexec spawned on other slurm nodes are never signaled and are orphaned, running
+    # (and holding memory) indefinitely after RAVEN has already moved on to the next generation.
+    popenKwargs = {} if platform.system() == 'Windows' else {'start_new_session': True}
     process = utils.pickleSafeSubprocessPopen(command, shell=self.code.getRunOnShell(),
                                               stdout=outFileObject, stderr=outFileObject,
-                                              cwd=localenv['PWD'], env=localenv)
+                                              cwd=localenv['PWD'], env=localenv, **popenKwargs)
 
     # we create a variable that monitors the reason for the code stopping
     # Options are:
@@ -695,7 +732,7 @@ class Code(Model):
         if timeout is not None and time.time() > timeout and process.returncode is None:
           self.raiseAWarning('walltime exceeded in run in working dir: '
                              + str(metaData['subDirectory']) + '. Killing the run...')
-          process.kill()
+          self._killProcessTree(process)
           process.returncode = -1
           reasonStoppingCode = 'Timeout'
         # 2) Check stop criteria, if applicable
@@ -708,7 +745,7 @@ class Code(Model):
               self.raiseAMessage(f'Code "{self.code.name}". Job ID: "{str(process.pid)}" '
                                  f'(type: "{self.code.printTag}") triggered a stopping '
                                  'criteria to halt the run. Return code is set to 0!')
-              process.kill()
+              self._killProcessTree(process)
               process.returncode = 0
               reasonStoppingCode = 'StoppingCondition'
             lastCheck = time.time()
